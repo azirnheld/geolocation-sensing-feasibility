@@ -277,16 +277,10 @@ panel_with_total <- bind_rows(panel, panel |> mutate(app = "Both apps"))
 gps_mechanism_by_app <- panel_with_total |>
   count(app, gps_explanation, name = "n") |> complete(app, gps_explanation = explanation_levels, fill = list(n = 0L)) |>
   group_by(app) |>
-  mutate(panel |>
-           filter(app == "m-Path", gps_explanation == "no_movement") |>
-           count(ParticipantID, sort = TRUE)
-         
-         missing_windows |>
-           filter(ParticipantID %in% c("P024", "P026")) |>
-           select(ParticipantID, gap_duration_h, starts_with("n_"))
-         pct            = 100 * n / sum(n),
-         pct_of_missing = if_else(gps_explanation == "gps_observed", NA_real_,
-                                  100 * n / sum(n[gps_explanation != "gps_observed"]))
+  mutate(
+    pct            = 100 * n / sum(n),
+    pct_of_missing = if_else(gps_explanation == "gps_observed", NA_real_,
+                             100 * n / sum(n[gps_explanation != "gps_observed"]))
   ) |>
   ungroup() |>
   left_join(gps_explanation_lookup |> select(gps_explanation, label_short, label_long, order),
@@ -377,7 +371,94 @@ missing_windows_by_reason <- missing_windows |>
 missing_windows_by_reason
 
 
-dir.create(output_dir, showWarnings = FALSE, recursive = TRUE)
+##### 8. HEATMAP DATA (EUROPE/AMSTERDAM TIME) #####
+# Classification uses UTC bins; for plotting, each bin is converted to local
+# time so the vertical axis reads as clock time (EMA prompts at 09/13/17/21).
+participant_labels <- lk_analysis |>
+  select(ParticipantID, app, onboarding_group, phone_os) |>
+  arrange(app, phone_os, onboarding_group, ParticipantID) |>
+  group_by(app, phone_os, onboarding_group) |>
+  mutate(group_index = row_number()) |>
+  ungroup() |>
+  mutate(anon_label = paste0(phone_os, " \u00b7 ", onboarding_group, " \u00b7 #", group_index))
+
+heatmap_data <- panel |>
+  mutate(
+    gps_explanation = factor(gps_explanation, levels = explanation_levels),
+    hour_local      = with_tz(hour_bin, tz_local),
+    date            = as.Date(hour_local, tz = tz_local),
+    hour_of_day     = hour(hour_local)
+  ) |>
+  group_by(ParticipantID) |>
+  mutate(study_day = as.integer(date - min(date)) + 1L) |>
+  ungroup() |>
+  left_join(participant_labels |> select(ParticipantID, anon_label), by = "ParticipantID")
+
+stopifnot(!anyNA(heatmap_data$gps_explanation), !anyNA(heatmap_data$anon_label))
+
+# Identical horizontal range for both figures
+day_limits <- range(heatmap_data$study_day) + c(-0.5, 0.5)
+
+##### 9. FIGURES: ONE PER APPLICATION #####
+participant_levels <- function(data) {
+  str_sort(unique(as.character(data$anon_label)), numeric = TRUE)
+}
+
+plot_gps_heatmap <- function(data, app_label, panel_title, ncol = 3) {
+  
+  app_data <- data |>
+    filter(app == app_label)
+  
+  app_data <- app_data |>
+    mutate(anon_label = factor(as.character(anon_label), levels = participant_levels(app_data)))
+  
+  ggplot(app_data, aes(x = study_day, y = hour_of_day)) +
+    geom_tile(aes(fill = gps_explanation), width = 1, height = 1) +
+    facet_wrap(vars(anon_label), ncol = ncol, dir = "h") +
+    scale_fill_manual(
+      values = explanation_colours,
+      limits = explanation_levels,
+      breaks = explanation_levels,
+      labels = \(x) unname(explanation_labels[x]),
+      drop   = FALSE,
+      name   = NULL
+    ) +
+    scale_x_continuous(
+      breaks = c(1, 5, 10, 15),
+      limits = day_limits,
+      expand = expansion(mult = 0)
+    ) +
+    scale_y_reverse(
+      breaks = c(0, 6, 12, 18, 23),
+      labels = c("00:00", "06:00", "12:00", "18:00", "23:00"),
+      limits = c(23.5, -0.5),
+      expand = expansion(mult = 0)
+    ) +
+    labs(title = panel_title, x = "Study day", y = "Hour of day (local time)") +
+    guides(fill = guide_legend(nrow = 2, byrow = TRUE)) +
+    theme_minimal(base_size = 11) +
+    theme(
+      plot.title       = element_text(size = 15, face = "bold", margin = margin(b = 8)),
+      strip.text       = element_text(size = 10, colour = "black", margin = margin(t = 3, b = 3)),
+      axis.text        = element_text(size = 9, colour = "black"),
+      axis.title       = element_text(size = 11),
+      panel.grid       = element_blank(),
+      panel.background = element_rect(fill = "grey96", colour = NA),
+      panel.spacing    = grid::unit(0.7, "lines"),
+      legend.position  = "bottom",
+      legend.text      = element_text(size = 10),
+      legend.key.width  = grid::unit(0.5, "cm"),
+      legend.key.height = grid::unit(0.5, "cm"),
+      plot.background  = element_rect(fill = "white", colour = NA),
+      plot.margin      = margin(8, 10, 8, 8)
+    )
+}
+
+gps_plot_avicenna <- plot_gps_heatmap(heatmap_data, "Avicenna", "Avicenna")
+gps_plot_mpath    <- plot_gps_heatmap(heatmap_data, "m-Path",   "m-Path Sense")
+
+gps_plot_avicenna
+gps_plot_mpath
 
 # Width 10 in x 120 dpi = 1200 px (JMIR maximum); height scales with panel rows
 fig_height <- function(n_participants, ncol = 3) {
